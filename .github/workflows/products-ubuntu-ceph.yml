@@ -93,6 +93,31 @@ jobs:
             echo "PPA_DOWNSTREAM_CALLBACK_PREFLIGHT=pass write_authorization_unexercised=true"
           fi
 
+      - name: Verify requested content commit and authenticated Ceph access
+        shell: bash
+        env:
+          REPO_TOKEN: ${{ secrets.REPO_TOKEN }}
+          PPA_CONTENT_COMMIT: ${{ inputs.content_commit }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PPA_CONTENT_COMMIT" ]]; then
+            [[ "$PPA_CONTENT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Expected a full content commit SHA"; exit 1; }
+            observed="$(curl -fsS --connect-timeout 15 --max-time 60 \
+              -H 'Accept: application/vnd.github+json' \
+              -H "Authorization: Bearer ${REPO_TOKEN}" \
+              "https://api.github.com/repos/conholdate/products.conholdate.com/commits/${PPA_CONTENT_COMMIT}" |
+              python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')"
+            test "$observed" = "$PPA_CONTENT_COMMIT" || { echo "::error::GitHub content commit mismatch"; exit 1; }
+          fi
+          # Fail before cleanup, checkout or Hugo if the production bucket is inaccessible.
+          count="$(AWS_MAX_ATTEMPTS=1 AWS_PAGER='' aws s3api list-objects-v2 \
+            --bucket products-conholdate-com --max-keys 1 \
+            --endpoint-url "$AWS_ENDPOINT_URL" --region "$AWS_DEFAULT_REGION" \
+            --cli-connect-timeout 15 --cli-read-timeout 30 \
+            --query KeyCount --output text)"
+          [[ "$count" == 0 || "$count" == 1 ]] || { echo "::error::Unexpected Ceph listing result"; exit 1; }
+          echo "PPA_DOWNSTREAM_CEPH_PREFLIGHT=pass"
+
       - name: Clean runner workspace
         shell: bash
         run: |
@@ -100,7 +125,60 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE"
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
+      - name: Reuse verified local content checkout
+        id: local_checkout
+        shell: bash
+        env:
+          PPA_CONTENT_COMMIT: ${{ inputs.content_commit }}
+        run: |
+          set -euo pipefail
+          export GIT_NO_REPLACE_OBJECTS=1
+          echo "reused=false" >> "$GITHUB_OUTPUT"
+          # Blank commit retains the established manual master checkout.
+          if [[ -z "$PPA_CONTENT_COMMIT" ]]; then exit 0; fi
+          [[ "$PPA_CONTENT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          workspace="$(realpath -e -- "$GITHUB_WORKSPACE")"
+          work_root="$(dirname "$(dirname "$workspace")")"
+          source="$work_root/product-pages-agent/product-pages-agent/.git/ppa-runtime/products.conholdate.com"
+          site="$workspace/site"
+          if [[ ! -d "$source/.git" ]]; then
+            echo "PPA_LOCAL_CHECKOUT=unavailable"
+            exit 0
+          fi
+          # Only the established sibling runtime repository is eligible, not an input-supplied path.
+          test "$(realpath -e -- "$source")" = "$source"
+          test ! -L "$source/.git"
+          test "$(git -C "$source" rev-parse --show-toplevel)" = "$source"
+          origin="$(git -C "$source" config --local --get remote.origin.url)"
+          case "$origin" in
+            https://github.com/conholdate/products.conholdate.com|https://github.com/conholdate/products.conholdate.com.git|git@github.com:conholdate/products.conholdate.com|git@github.com:conholdate/products.conholdate.com.git) ;;
+            *) echo "::error::Unexpected local content repository identity"; exit 1 ;;
+          esac
+          if [[ "$(git -C "$source" rev-parse --is-shallow-repository)" != false ]] || \
+             [[ -e "$source/.git/objects/info/alternates" ]] || \
+             ! git -C "$source" cat-file -e "$PPA_CONTENT_COMMIT^{commit}" 2>/dev/null; then
+            echo "PPA_LOCAL_CHECKOUT=ineligible"
+            exit 0
+          fi
+          test ! -e "$site" && test ! -L "$site"
+          # On the same filesystem, local clone hardlinks immutable objects. Do not use --shared
+          # or --reference: the deployment must survive removal of the source object store.
+          if [[ "$(stat -c %d "$source/.git/objects")" != "$(stat -c %d "$workspace")" ]]; then
+            echo "PPA_LOCAL_CHECKOUT=different_filesystem"
+            exit 0
+          fi
+          git clone --local --no-checkout -- "$source" "$site"
+          test ! -e "$site/.git/objects/info/alternates"
+          git -C "$site" remote set-url origin https://github.com/conholdate/products.conholdate.com
+          git -C "$site" config --local gc.auto 0
+          git -C "$site" fsck --connectivity-only --no-dangling --no-reflogs "$PPA_CONTENT_COMMIT"
+          git -C "$site" checkout --detach "$PPA_CONTENT_COMMIT"
+          test "$(git -C "$site" rev-parse --verify HEAD)" = "$PPA_CONTENT_COMMIT"
+          echo "reused=true" >> "$GITHUB_OUTPUT"
+          echo "PPA_LOCAL_CHECKOUT=verified"
+
       - name: Checkout theme repo
+        if: ${{ steps.local_checkout.outputs.reused != 'true' }}
         uses: actions/checkout@v4
         with:
           repository: conholdate/products.conholdate.com
@@ -111,6 +189,19 @@ jobs:
           submodules: false
           persist-credentials: false
           path: site
+
+      - name: Verify deployment checkout identity
+        shell: bash
+        env:
+          PPA_CONTENT_COMMIT: ${{ inputs.content_commit }}
+        run: |
+          set -euo pipefail
+          export GIT_NO_REPLACE_OBJECTS=1
+          actual="$(git -C "$GITHUB_WORKSPACE/site" rev-parse --verify HEAD)"
+          if [[ -n "$PPA_CONTENT_COMMIT" ]]; then
+            test "$actual" = "$PPA_CONTENT_COMMIT" || { echo "::error::Deployment checkout SHA mismatch"; exit 1; }
+          fi
+          echo "PPA_DEPLOYMENT_CONTENT_SHA=$actual"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

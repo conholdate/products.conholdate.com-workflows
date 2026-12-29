@@ -1,0 +1,37 @@
+name: PPA Deployment Checkout CI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/products-ubuntu-ceph.yml'
+      - '.github/workflows/ppa-deployment-checkout-ci.yml'
+      - 'tests/test_deployment_checkout.py'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/products-ubuntu-ceph.yml'
+      - '.github/workflows/ppa-deployment-checkout-ci.yml'
+      - 'tests/test_deployment_checkout.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checkout-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run deployment checkout regression tests
+        run: |
+          python3 -m unittest discover \
+            -s tests \
+            -p test_deployment_checkout.py \
+            -v
