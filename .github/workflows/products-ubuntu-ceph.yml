@@ -139,7 +139,7 @@ jobs:
           [[ "$PPA_CONTENT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
           workspace="$(realpath -e -- "$GITHUB_WORKSPACE")"
           work_root="$(dirname "$(dirname "$workspace")")"
-          source="$work_root/product-pages-agent/product-pages-agent/.git/ppa-runtime/products.conholdate.com"
+          source="/home/administrator/ppa-runtime/products.conholdate.com"
           site="$workspace/site"
           if [[ ! -d "$source/.git" ]]; then
             echo "PPA_LOCAL_CHECKOUT=unavailable"
